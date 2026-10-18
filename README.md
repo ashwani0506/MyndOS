@@ -13,12 +13,12 @@ status table below is honest about what is built and what isn't.
 
 | Component | State |
 |---|---|
-| Wake word → STT → TTS loop | **Working.** openWakeWord ("hey jarvis"), faster-whisper transcription, pyttsx3 speech. |
+| Wake word → STT → TTS loop | **Working.** openWakeWord ("hey jarvis"), faster-whisper transcription, Piper speech. |
 | Model router (`brain.py`) | **Working.** Tiered, multi-provider, cooldown-aware fallback, plus intent routing per turn. |
 | Trusted execution layer (`tools.py`) | **Working.** Risk-tiered registry, confirmation gate, action log. |
 | Tools | Clipboard read, scoped file read, confirmed file write, remember a fact. |
 | No-model handlers (`handlers.py`) | **Working.** Time and date answered from the standard library, with no model call at all. |
-| Speech (`tts.py`) | **Working.** Fixed phrases pre-rendered to WAV and played from disk; an engine per utterance, which is what makes repeated speech work at all. |
+| Speech (`tts.py`) | **Working.** Piper, a local neural voice. Streams sentence by sentence, so speech starts ~325ms in rather than after the whole reply is synthesised. |
 | Transcription confidence gate | **Working.** A capture Whisper isn't confident about is discarded rather than answered. |
 | Persona + user profile | **Working.** Plain markdown, re-read per request. |
 | Text REPL (`agent.py`) | **Working.** Full tool-calling loop. |
@@ -28,7 +28,7 @@ status table below is honest about what is built and what isn't.
 | Wake word (`wakeword.py`) | **Working.** openWakeWord's pretrained `hey_jarvis`, one 1.2MB classifier instead of continuous full ASR. |
 | Status panel (`ui.py`) | **Working.** Always-on-top strip: state, level meter, what it heard, what it replied. |
 | Push-to-talk (`hotkey.py`) | **Working.** Right Ctrl starts a turn with no wake word and no spoken acknowledgement. |
-| Intent router / VAD / local TTS | Intent router and VAD **working**; TTS is still pyttsx3 — see Roadmap. |
+| Intent router / VAD | Intent router and VAD **working**. |
 
 ---
 
@@ -447,7 +447,7 @@ Four decisions shape it, and each one is a way the report could have lied:
 - **The stages tile the turn.** `lap` closes one as it opens the next, so the
   seven rows add up to the total and unmeasured time has nowhere to hide.
 - **The first turn of each sitting is excluded**, and the report says so.
-  Whisper loading and pyttsx3 waking its device are paid once and never again;
+  Whisper loading is paid once and never again (Piper is warmed at startup);
   left in, that single turn *is* the p95 and describes a machine nobody uses.
   Below two surviving turns it declines to filter at all and says that instead
   — three commands across a day is three sittings of one, and trading a real
@@ -465,42 +465,59 @@ hang at the end, and both of those are silence he sat through. Filing them as
 speech would have shortened the reported wait by about a second — in the
 flattering direction, in the one number the whole measurement exists to produce.
 
-### Saying the same four things faster
+### A voice that starts talking before it finishes thinking
 
-Most of what this says back is one of a handful of fixed lines: *"Yes, sir"* on
-every wake word, *"I didn't catch that"* on every misfire. Synthesising those
-live means the speech engine does identical work every time, and on the voice
-path that work is `ack` — a measured stage sitting between him finishing the
-wake word and the microphone reopening.
+The speech engine was pyttsx3, which is SAPI5 — the Windows 98-era synth. It
+worked, and it cost more than the model. Measured, on this machine:
 
-So they're rendered to WAV once at startup and played from disk afterwards,
-which skips building an engine at all. Taken from hey-jev, which pre-renders its
-scripted lines for the same reason. Replies a model wrote still go through the
-engine live, because there is no second time for those.
+```
+synthesise a full reply, then play it   ~2,400ms before any sound
+```
 
-Two details that turned out to matter more than the caching:
+It also had to be built fresh for every utterance. pyttsx3 only honours the
+first `say()` of an engine's life: three consecutive utterances measured
+3711ms, 174ms and 114ms, the last two returning *without making a sound*. The
+`gc.collect()` that disposed of each engine was load-bearing rather than
+housekeeping, because pyttsx3 keeps engines behind a weak reference and hands
+the same spent one back from every `init()`. That was a live bug — the
+assistant would answer the first wake word and then be mute until restarted,
+which from the outside looks like the *model* failing.
 
-- **pyttsx3 only honours the first `say()` of an engine's life.** Three
-  consecutive utterances on one engine measured 3711ms, 174ms and 114ms — the
-  second and third returned without making a sound. That was a live bug, not a
-  theoretical one: the assistant would answer the first wake word and then be
-  mute until restarted, which from the outside looks like the *model* failing.
-  An engine is now built per utterance and disposed of, and the `gc.collect()`
-  that does the disposing is load-bearing — pyttsx3 keeps engines behind a weak
-  reference and hands the same one back from every `init()`, so without
-  collecting it the next utterance gets the spent engine and is silent.
-- **SAPI5 pads every rendered phrase with silence**, measured at 0.10s before
-  the first word and 0.70s after the last. Live speech doesn't do this, so it's
-  an artefact of rendering — and that trailing 0.7s is dead air he waits through
-  on every single wake word. `_trim()` strips it, which took the acknowledgement
-  from ~2300ms to ~1200ms. It bails rather than guesses in every direction: a
-  format it can't measure, a file with no frames, or audio that's silent
-  throughout all leave the file untouched. Shortening a file is an optimisation;
-  writing an empty one would be a phrase the assistant can no longer say.
+It's replaced by **Piper**, a local neural voice (`en_GB-alan-medium`, 63MB,
+downloaded once). Three things fall out of the change:
 
-The cache is keyed by exact text, which is why the callers hold their phrases in
-named constants — pre-rendering *"Yes, sir"* and then speaking *"Yes sir"* is a
-cache that never hits and never says so.
+- **Speech starts at ~325ms instead of ~2,400ms.** Piper yields one chunk per
+  sentence — measured, on a three-sentence reply, at 221ms, 416ms and 626ms —
+  and each is written to the output stream as it arrives. So it says the first
+  sentence while the second is still being computed, and `speak()` still
+  returns only once the last one has been played, which everything downstream
+  depends on.
+- **The pre-rendered phrase cache is gone.** It existed to hide SAPI5's cost,
+  and it did: caching *"Yes, sir"* took `ack` from ~2,300ms to ~1,200ms. Piper
+  synthesises the same phrase in **72ms**, which is less time than reading a
+  file back. So the cache, its hash-named directory, its WAV trimmer and their
+  tests were deleted rather than ported — they were compensating for a library
+  this no longer uses.
+- **Failures became visible.** pyttsx3 failed by going silent. A missing Piper
+  model prints the exact command to download it.
+
+Synthesis is ~60ms per second of audio after a one-time warmup. That warmup is
+real and is why `main.py` calls `tts.warm()` before the first wake word: the
+model takes 3.5s off disk, and the *first* synthesis costs ~2,400ms because
+that is where onnxruntime builds the graph. Every one after it was measured at
+72–314ms. Paying either inside a turn would look exactly like the assistant
+being slow to wake.
+
+The voice model is downloaded separately and is gitignored — it is 63MB, and it
+is machine-local data, not source:
+
+```bash
+python -c "from piper.download_voices import download_voice; from pathlib import Path; download_voice('en_GB-alan-medium', Path('backend/models/piper'))"
+```
+
+ponytail: one voice, English, chosen at load. A second language or a
+per-request voice is a config value and a dictionary, not before something
+needs one.
 
 ### Not answering what it didn't hear
 
@@ -687,16 +704,14 @@ the speed.
    real `EXPLICIT` tool; the authorisation path it needs is already built and
    tested.
 2. **Voice rebuild** — openWakeWord (replacing Vosk), VAD-terminated capture, a
-   pre-rendered phrase cache, a transcription confidence gate, the status panel
-   and push-to-talk are all in. The spoken acknowledgement is already skipped on
-   the hotkey path, which is the cheap half of that saving; still to go, in the
-   order the measurements justify:
+   transcription confidence gate, the status panel, push-to-talk and Piper are
+   all in. The spoken acknowledgement is skipped on the hotkey path; still to
+   go, in the order the measurements justify:
    - **A tone instead of a spoken acknowledgement on the wake-word path.**
-     *"Yes, sir"* costs ~1200ms there, and the panel can't help from across the
-     room. ~150ms, and a tone can't talk over you.
-   - **Piper replacing pyttsx3.** Speaking the reply is ~2400ms, the single
-     biggest item in a turn. pyttsx3 is also the reason an engine has to be
-     built per utterance just to speak twice.
+     *"Yes, sir"* is ~72ms to synthesise and ~1,100ms to *say*, and the panel
+     can't help from across the room. A tone is ~150ms and can't talk over you.
+     Piper made this the largest remaining fixed cost precisely by making
+     everything around it cheap.
    - **`small.en` on CUDA.** Less pressing than it was: the wake word is a
      dedicated model now, so Whisper no longer has to get a proper noun right,
      and proper nouns were what `base.en` kept mangling. The trigger is

@@ -168,9 +168,10 @@ def test_a_voice_stage_is_not_a_model_call():
 
 
 def test_the_first_turn_of_a_burst_is_dropped_as_cold():
-    """Whisper loading and pyttsx3 waking are paid on the first turn of a
-    sitting and never again. In a 20-turn sample that one turn sits in the p95
-    and describes a machine that doesn't exist."""
+    """Whisper loading is paid on the first turn of a sitting and never again.
+    In a 20-turn sample that one turn sits in the p95 and describes a machine
+    that doesn't exist. (The speech engine used to be the other half of this;
+    Piper is warmed at startup now, so the first turn no longer pays for it.)"""
     out = _voice(
         # Sitting one: cold 6s transcribe, then warm.
         _turn(9000, at="2026-10-02T12:00:00", transcribe=6000),

@@ -204,8 +204,8 @@ def _drop_warmup(records: list[dict], gap_ms: int = 30_000, least: int = 2) -> t
     """Drop the first turn of each burst, and count them.
 
     A burst is turns less than 30s apart -- that's one sitting, and it is the
-    *first* turn of it that pays for Whisper loading into memory and pyttsx3
-    waking its device. Every turn after that is the warm machine, which is the
+    *first* turn of it that pays for Whisper loading into memory. Every turn
+    after that is the warm machine, which is the
     one worth measuring. Excluding the first of each burst removes the cold
     outlier and keeps everything else, which is the opposite of dropping turns
     for being close together.

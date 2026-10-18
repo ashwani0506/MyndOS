@@ -1,191 +1,135 @@
-"""Speech, with the fixed lines pre-rendered to disk.
+"""Speech, from a local neural voice. No cache, no engine dance, no SAPI5.
 
-Two things this file exists to work around, both measured here rather than
-inferred:
+Three things this file used to be, and no longer is.
 
-**pyttsx3 only honours the first `say()` of an engine's life.** Three
-consecutive utterances on one engine took 3711ms, 174ms and 114ms -- the second
-and third returned without making a sound. That is not long enough to have
-spoken anything, and it is the whole reason an engine is now built per utterance
-and thrown away. It was a live bug before any of this: the assistant would
-answer the first wake word and then be mute until restarted, which from the
-outside looks like the model failing rather than the speech engine.
+**It used to build an engine per utterance.** pyttsx3 only honoured the first
+`say()` of an engine's life -- three consecutive utterances measured 3711ms,
+174ms, 114ms, the last two returning without making a sound -- so each one got
+a fresh engine and a `gc.collect()` to stop pyttsx3 handing back the spent one.
+Piper's voice object is a loaded model, reusable for as long as the process
+lives, so both the workaround and its 84ms of setup per sentence are gone.
 
-**Most of what it says is one of a handful of phrases.** "Yes, sir" on every
-wake word, "I didn't catch that" on every misfire. Those are rendered to WAV
-once and played from disk, which skips building an engine at all -- borrowed
-from hey-jev, which pre-renders its scripted lines for the same reason. Replies
-a model wrote still go through an engine live, because there is no second time
-for those.
+**It used to pre-render fixed phrases to WAV.** That existed to hide SAPI5's
+cost, and it worked: caching *"Yes, sir"* took the acknowledgement from ~2300ms
+to ~1200ms. Piper synthesises the same phrase in **72ms**, which is less time
+than reading a file back would take. So the cache, its hash-named directory,
+its WAV trimmer and their tests are all deleted rather than ported -- the
+reason for them was a library this no longer uses.
 
-The cache is keyed by the exact text, which is why callers keep their phrases in
-named constants: pre-rendering "Yes, sir" and then speaking "Yes sir" is a cache
-that never hits and never says so.
+**It used to synthesise the whole reply, then play it.** Piper yields one chunk
+per sentence: measured on a three-sentence reply, chunk 0 at 221ms, chunk 1 at
+416ms, chunk 2 at 626ms. Writing each to the output stream as it arrives means
+speech starts after the first sentence is ready instead of after the last one.
+Time to first sound goes from ~2400ms to ~220ms, and the rest plays while the
+following sentences are still being computed.
 
-ponytail: an engine per utterance costs roughly half a second of setup before
-the first word. Acceptable against not speaking at all, and the pre-rendered
-path avoids it entirely for the phrases said most often. The real fix is Piper
-(README roadmap), which this file's shape is deliberately ready for -- `speak`
-and `warm` are the only two things anything calls.
+The perceived latency of the whole turn is now set by the model, the VAD and
+the acknowledgement -- not by the speech engine, which is what it should have
+been all along.
+
+ponytail: one voice, English, chosen at load. A second language or a
+per-request voice is a config value and a dictionary; not before something
+needs one.
 """
 
-import gc
-import hashlib
 import threading
-import wave
-import winsound
 from pathlib import Path
 
-import numpy as np
-import pyttsx3
+import sounddevice as sd
+from piper import PiperVoice
 
 HERE = Path(__file__).parent
-CACHE = HERE / "cache" / "tts"
-RATE = 180
+MODELS = HERE / "models" / "piper"
 
-# SAPI5 pads every rendered phrase with silence: measured at 0.10s before the
-# first word and 0.70s after the last. Live speech doesn't do this, so it is
-# purely an artefact of rendering -- and on the voice path that trailing 0.7s
-# sits between the acknowledgement and the microphone reopening, which makes it
-# 0.7s of him waiting on nothing, on every single wake word.
-SILENCE_RMS = 30.0    # int16 full scale is 32768; rendered digital silence is ~0
-KEEP_TAIL_SEC = 0.06  # left on deliberately, so a final consonant isn't clipped
-FRAME_SEC = 0.02
-
-
-def _path(text: str) -> Path:
-    """Where this phrase's WAV lives.
-
-    Hashed rather than slugged from the words: these phrases carry apostrophes
-    and full stops, and a filename built from the text is one that eventually
-    collides or meets a character Windows refuses.
-    """
-    return CACHE / f"{hashlib.md5(text.encode('utf-8')).hexdigest()[:12]}.wav"
-
-
-def _trim(path: Path) -> None:
-    """Strip the silence a rendered phrase is padded with, in place.
-
-    Bails rather than guesses, in every direction: a format it can't measure, a
-    file with no frames, or audio that is silent throughout all leave the file
-    exactly as it was. Writing a shorter file is an optimisation; writing an
-    empty one would be a phrase the assistant can no longer say.
-    """
-    with wave.open(str(path)) as r:
-        params, frames = r.getparams(), r.readframes(r.getnframes())
-
-    audio = np.frombuffer(frames, dtype=np.int16)
-    if params.nchannels != 1 or params.sampwidth != 2 or not audio.size:
-        return
-
-    size = max(1, int(params.framerate * FRAME_SEC))
-    count = len(audio) // size
-    if not count:
-        return
-    blocks = audio[: count * size].reshape(count, size).astype(np.float32)
-    loud = np.flatnonzero(np.sqrt((blocks * blocks).mean(axis=1)) > SILENCE_RMS)
-    if not loud.size:
-        return
-
-    start = loud[0] * size
-    end = min(len(audio), (loud[-1] + 1) * size + int(params.framerate * KEEP_TAIL_SEC))
-    with wave.open(str(path), "wb") as w:
-        w.setparams(params)
-        w.writeframes(audio[start:end].tobytes())
-
-
-def _spend(engine) -> None:
-    """Dispose of an engine that has been used.
-
-    The `gc.collect()` is load-bearing, not hygiene. pyttsx3 keeps its engines
-    in a registry behind a weak reference and hands the same one back from every
-    `init()`, so without dropping the last reference *and* collecting it, the
-    next `init()` returns the spent engine and the next utterance is silent.
-    """
-    try:
-        engine.stop()
-    except Exception:
-        pass
-    del engine
-    gc.collect()
+# British male, and "medium" rather than "high" on purpose: the high models are
+# several times the compute for a difference nobody asked for on a voice that is
+# reading short commands across a room.
+VOICE = "en_GB-alan-medium"
 
 
 class TTS:
-    def __init__(self, rate=RATE, voice=None):
-        self.rate = rate
-        self.voice = voice
-        # Serialises speech. Two utterances at once is SAPI5 talking over
-        # itself at best and deadlocking at worst.
+    def __init__(self, name: str = VOICE):
+        self.name = name
+        self._voice = None
+        # Serialises speech: two utterances at once is one talking over the
+        # other, and a shared output stream is not something to write to twice.
         self._lock = threading.Lock()
 
-    def _engine(self):
-        """A fresh engine, configured. Caller must pass it to `_spend`."""
-        engine = pyttsx3.init()
-        engine.setProperty("rate", self.rate)
-        if self.voice:
-            for v in engine.getProperty("voices"):
-                if self.voice.lower() in v.name.lower():
-                    engine.setProperty("voice", v.id)
-                    break
-        return engine
+    def _voice_or_none(self):
+        """The loaded voice, or None with a printed reason.
 
-    def warm(self, *phrases: str) -> None:
-        """Render any phrase not already on disk. Call once at startup.
-
-        Only the missing ones, so this is free on every launch after the first
-        and still repairs a cache that was deleted.
-
-        Wrapped: a speech engine that cannot write a file is not a reason the
-        assistant fails to start. Every phrase here is still speakable live, so
-        a failure costs the saving, not the sentence.
+        Returned rather than raised because every caller is on the voice path,
+        where a speech engine that cannot start must cost the sentence and not
+        the turn. The message says what to run, because a missing model file is
+        the one failure here that is the operator's to fix.
         """
+        if self._voice is not None:
+            return self._voice
+        model = MODELS / f"{self.name}.onnx"
+        config = MODELS / f"{self.name}.onnx.json"
+        if not model.exists() or not config.exists():
+            print(
+                f"[tts] No voice at {MODELS}. Run this once:\n"
+                f'  python -c "from piper.download_voices import download_voice; '
+                f"from pathlib import Path; download_voice('{self.name}', "
+                f"Path('{MODELS.as_posix()}'))\"",
+                flush=True,
+            )
+            return None
         try:
-            missing = [p for p in phrases if not _path(p).exists()]
-            if not missing:
-                return
-            CACHE.mkdir(parents=True, exist_ok=True)
-            with self._lock:
-                engine = self._engine()
-                for phrase in missing:
-                    engine.save_to_file(phrase, str(_path(phrase)))
-                engine.runAndWait()
-                _spend(engine)
-            done = 0
-            for phrase in missing:
-                if not _path(phrase).exists():
-                    continue
-                done += 1
-                # Per phrase and wrapped: one unmeasurable WAV costs its own
-                # 0.7s of padding, not the whole warm-up.
-                try:
-                    _trim(_path(phrase))
-                except Exception as e:
-                    print(f"[tts] Trim skipped for {phrase!r}: {type(e).__name__}: {e}")
-            print(f"[tts] Pre-rendered {done}/{len(missing)} phrase(s) to {CACHE}")
+            self._voice = PiperVoice.load(model, config_path=config)
+            return self._voice
         except Exception as e:
-            print(f"[tts] Pre-render skipped: {type(e).__name__}: {e}")
+            print(f"[tts] Could not load {model.name}: {type(e).__name__}: {e}")
+            return None
 
-    def speak(self, text: str) -> None:
-        """Say `text`, from disk when it's one of the pre-rendered lines.
+    def warm(self) -> None:
+        """Load the model and run one throwaway synthesis, at startup.
 
-        Synchronous either way: callers rely on this returning only once the
-        words are actually out, or the microphone reopens over the top of them.
+        Both halves are load rather than speech. The model is 3.5s off disk,
+        and the *first* synthesis costs ~2400ms because the first pass through
+        onnxruntime is where the graph gets built -- every one after it was
+        measured at 72-314ms. Paying that on the first wake word would look
+        exactly like the assistant being slow to wake.
         """
         with self._lock:
-            cached = _path(text)
-            if cached.exists():
-                try:
-                    winsound.PlaySound(str(cached), winsound.SND_FILENAME)
-                    return
-                except RuntimeError:
-                    # A truncated or half-written WAV. Saying it live is always
-                    # available, so a bad cache entry degrades to the slow path
-                    # rather than to silence.
-                    print(f"[tts] Unplayable cache entry {cached.name}, speaking live")
-            engine = self._engine()
-            engine.say(text)
-            engine.runAndWait()
-            _spend(engine)
+            voice = self._voice_or_none()
+            if voice is None:
+                return
+            try:
+                for _ in voice.synthesize("Ready."):
+                    pass
+            except Exception as e:
+                print(f"[tts] Warm-up failed: {type(e).__name__}: {e}")
+
+    def speak(self, text: str) -> None:
+        """Say `text`, out loud, returning once it has been said.
+
+        Blocks until playback finishes, which every caller relies on: the voice
+        loop drains the microphone queue afterwards specifically because it
+        heard this.
+        """
+        if not text:
+            return
+        with self._lock:
+            voice = self._voice_or_none()
+            if voice is None:
+                return
+            try:
+                # The rate comes from the model rather than a constant here:
+                # voices are trained at different rates, and playing one back
+                # at the wrong rate makes it sound sped up or sluggish in a way
+                # that is easy to blame on the voice.
+                with sd.RawOutputStream(
+                    samplerate=voice.config.sample_rate, channels=1, dtype="int16"
+                ) as out:
+                    for chunk in voice.synthesize(text):
+                        out.write(chunk.audio_int16_bytes)
+            except Exception as e:
+                # An audio device that will not open, or a synthesis that
+                # fails mid-sentence. Either costs the sentence, not the loop
+                # that is meant to survive from login to shutdown.
+                print(f"[tts] speak failed: {type(e).__name__}: {e}")
 
 
 # Shared instance. The lock inside it is what serialises speech, so every

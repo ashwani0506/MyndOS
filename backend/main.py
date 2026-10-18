@@ -34,16 +34,15 @@ ROLLING_DURATION_SEC = 10      # store last N seconds of audio
 # case he starts talking before the acknowledgement finishes.
 PRE_ROLL_SEC = 1
 
-# The lines it says back verbatim, held as constants because tts.py caches by
-# exact text: pre-rendering "Yes, sir" and then speaking "Yes sir" is a cache
-# that never hits and nothing that ever says so. Anything interpolated is
-# deliberately absent -- a phrase with a tool name in it is a different string
-# every time and could never be rendered ahead.
+# The lines it says back verbatim, held as constants so the same sentence is
+# written once. They used to exist for the speech cache, which hashed by exact
+# text -- pre-rendering "Yes, sir" and then speaking "Yes sir" was a cache that
+# never hit. Piper synthesises each in well under a tenth of a second, so there
+# is no cache to miss any more, and these are just names.
 ACK = "Yes, sir"
 NOT_HEARD = "I didn't catch that."
 NO_MODEL = "I can't reach a model right now."
 NOTHING_TO_SAY = "I've got nothing useful to say to that."
-SCRIPTED = (ACK, NOT_HEARD, NO_MODEL, NOTHING_TO_SAY)
 
 
 class Stopwatch:
@@ -119,9 +118,10 @@ def main():
     print("[main] Loading wake-word model...")
     detector = WakeWord()
 
-    # Before the first wake word, so the acknowledgement is never the thing
-    # being rendered while he waits for it.
-    tts.warm(*SCRIPTED)
+    # Before the first wake word, so neither the 3.5s model load nor the ~2.4s
+    # first-synthesis warmup is paid inside a turn. Piper has no per-phrase
+    # cache to prime -- one throwaway synthesis makes every later one fast.
+    tts.warm()
 
     buffer = RollingBuffer(max_duration=ROLLING_DURATION_SEC, samplerate=SAMPLERATE)
     transcriber = Transcriber()
