@@ -41,7 +41,10 @@ def _run(script):
 
     class Agent:
         def __init__(self, confirm):
-            pass
+            self.pending = []
+
+        def resolve_pending(self, text):
+            return None
 
         def say(self, text):
             said.append(text)

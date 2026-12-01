@@ -32,6 +32,31 @@ class Agent:
         # prompt. The voice loop passes one that speaks first, so a blocking
         # prompt mid-turn isn't a silent hang.
         self.confirm = confirm
+        # CONFIRM-tier calls waiting for his yes. Filled by tools.execute during
+        # a turn, read aloud by the voice loop, drained by resolve_pending.
+        self.pending: list[tuple[str, dict]] = []
+
+    def resolve_pending(self, text: str) -> str | None:
+        """If there is a queued action and he answered it, run or drop it.
+
+        Only a clear yes or no counts; anything else leaves the queue alone and
+        returns None, so the sentence goes to the model as normal.
+        """
+        if not self.pending:
+            return None
+        words = set(text.lower().replace(",", " ").replace(".", " ").split())
+        # No first: "do not" must never read as a yes because it contains "do".
+        if words & {"no", "nope", "cancel", "skip", "stop", "not"}:
+            name, _ = self.pending.pop(0)
+            tools._log({"tool": name, "outcome": "denied", "detail": "declined by voice"})
+            return f"Dropped {name}."
+        if words & {"yes", "yeah", "confirm"}:
+            name, args = self.pending.pop(0)
+            # Not user_initiated: that flag gates EXPLICIT tools, and this is a
+            # CONFIRM tool whose confirmation is the spoken yes just given.
+            result = tools.execute(name, args, confirm=lambda *_: True)
+            return f"{name}: {result}"
+        return None
 
     def say(self, text: str, tier: str | None = None) -> str:
         # Before any of this reaches a model. An explicit tier means he asked
@@ -111,6 +136,7 @@ class Agent:
                         args,
                         user_initiated=call.function.name in unlocked,
                         confirm=self.confirm,
+                        queue=self.pending,
                     )
                 self.history.append(
                     {"role": "tool", "tool_call_id": call.id, "content": result}

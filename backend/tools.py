@@ -237,11 +237,16 @@ def execute(
     *,
     user_initiated: bool = False,
     confirm: Callable[[Tool, dict], bool] | None = None,
+    queue: list | None = None,
 ) -> str:
     """Run a registered tool through the gate. Returns a string for the model.
 
     `user_initiated` must come from unlocked_by() on my own utterance -- never
     from the model asserting that a call was my idea.
+
+    `queue`, when given, parks CONFIRM-tier calls there instead of asking now.
+    The voice loop uses it: the question is read aloud after the reply, and the
+    answer is his next sentence, matched by Agent.resolve_pending.
     """
     args = args or {}
     entry = {"tool": name, "args": args, "user_initiated": user_initiated}
@@ -259,6 +264,11 @@ def execute(
             f"{name} needs a direct spoken command from the user. "
             f"Ask them to invoke it; do not retry."
         )
+
+    if t.risk is Risk.CONFIRM and queue is not None:
+        queue.append((name, args))
+        _log({**entry, "outcome": "queued"})
+        return f"{name} is queued and has NOT run. It runs only if the user says yes."
 
     if t.risk is Risk.CONFIRM and not (confirm or ask)(t, args):
         _log({**entry, "outcome": "denied"})

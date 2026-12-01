@@ -213,8 +213,10 @@ def test_window_never_starts_with_an_orphan_tool_message():
     assert sent[0][1]["role"] != "tool"
 
 
-def test_confirm_callback_reaches_the_gate():
-    """The voice loop passes its own prompt; it has to arrive at tools.execute."""
+def test_confirm_is_not_asked_mid_turn_but_queued_for_a_spoken_yes():
+    """The voice loop no longer blocks on a prompt mid-turn. A CONFIRM call is
+    parked on the agent's queue instead; the question is read after the reply,
+    and the callback is only used by the terminal path with no queue."""
     asked = []
 
     @tools.tool(Risk.CONFIRM, "test")
@@ -229,9 +231,10 @@ def test_confirm_callback_reaches_the_gate():
 
     a = agent.Agent(confirm=refuse)
     a.say("do the thing")
-    assert asked == ["_needs_yes"], "confirm callback never reached the gate"
-    declined = next(m for m in a.history if m["role"] == "tool")
-    assert "declined" in declined["content"]
+    assert asked == [], "asked mid-turn instead of queued"
+    assert [name for name, _ in a.pending] == ["_needs_yes"]
+    queued = next(m for m in a.history if m["role"] == "tool")
+    assert "queued" in queued["content"] and "NOT run" in queued["content"]
 
 
 if __name__ == "__main__":

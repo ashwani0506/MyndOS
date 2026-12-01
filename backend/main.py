@@ -313,7 +313,16 @@ def main():
             # "I didn't catch that" still opens a follow-up window, on purpose:
             # the natural reply to it is to say the thing again, and making
             # him say the wake word first is what this whole change removes.
-            answer = reply(agent, transcription) if transcription.strip() else NOT_HEARD
+            # A yes or no to a queued action is answered before the model sees
+            # the sentence, so "yes" can never be read as a new request.
+            answer = agent.resolve_pending(transcription) if transcription.strip() else None
+            if answer is None:
+                answer = reply(agent, transcription) if transcription.strip() else NOT_HEARD
+            # Anything the turn queued is read out now, so he hears what is
+            # waiting for a yes before the window closes.
+            if agent.pending:
+                name, _ = agent.pending[0]
+                answer += f" Waiting for your yes: {name.replace('_', ' ')}."
             clock.lap("action")
             panel.state("speaking")
             panel.replied(answer)
