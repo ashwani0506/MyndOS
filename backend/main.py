@@ -34,6 +34,25 @@ ROLLING_DURATION_SEC = 10      # store last N seconds of audio
 # case he starts talking before the acknowledgement finishes.
 PRE_ROLL_SEC = 1
 
+# Follow-ups. After a reply the microphone stays open this long for him to
+# answer back without the wake word -- the reply usually *is* a question, or
+# invites one. Silence for the whole window ends the conversation. Long enough
+# to start a sentence after hearing the answer, short enough that "listening"
+# stays tied to something he just asked for rather than becoming ambient.
+FOLLOW_UP_SEC = 4.0
+# The conversation re-arms the wake word after this many back-and-forths. A TV
+# or a second person talking can keep a window from ever closing on silence;
+# this is what keeps follow-ups bounded rather than continuous.
+MAX_FOLLOW_UPS = 5
+# Waited out after every reply, then thrown away. The microphone hears the
+# reply, and its last syllable is still in flight -- driver latency plus one
+# 80ms block -- when speak() returns. Read as the start of a follow-up, that
+# tail transcribes to a fragment, the fragment gets "I didn't catch that", and
+# that sentence's own tail opens the next window: an assistant talking to
+# itself until MAX_FOLLOW_UPS. Calibration knob: raise it if the panel ever
+# shows a follow-up he didn't say.
+SETTLE_SEC = 0.3
+
 # The lines it says back verbatim, held as constants so the same sentence is
 # written once. They used to exist for the speech cache, which hashed by exact
 # text -- pre-rendering "Yes, sir" and then speaking "Yes sir" was a cache that
@@ -164,7 +183,7 @@ def main():
     key = Hotkey()
 
     def take_turn(trigger: str) -> None:
-        """One voice turn, however it was started.
+        """One conversation -- a turn plus its follow-ups -- however it started.
 
         The trigger is not cosmetic. A hotkey turn skips the spoken
         acknowledgement: if he pressed a key he is at the keyboard looking at
@@ -214,89 +233,117 @@ def main():
             buffer.clear()
         clock.lap("ack")
 
-        # A fresh reader per turn, so no half-frame is carried over from the
-        # last one. Wrapped so the meter keeps moving while he talks: the main
-        # loop isn't running during a capture, and that is the one moment the
-        # readout most needs to show the microphone is live. Every third frame,
-        # because Tk redrawing 33 times a second to animate a bar of blocks
-        # would be the capture's own biggest cost.
-        read = vad.queue_reader(q_in, SAMPLERATE)
-        seen = 0
+        # One exchange per pass: hear, answer, then listen again without the
+        # wake word. The first pass is the turn that was triggered; every pass
+        # after it is a follow-up, which skips calibration (same room, seconds
+        # later -- `level` still holds) and the acknowledgement (he is
+        # mid-conversation; the panel turning green is enough). History needs
+        # nothing here: one Agent holds it for the whole session already.
+        for follow_up in range(MAX_FOLLOW_UPS + 1):
+            lead_in = vad.LEAD_IN_SEC
+            if follow_up:
+                # A clock per exchange, so each lands in voice.jsonl as its
+                # own row -- under its own trigger, because a follow-up has no
+                # acknowledgement in it and would flatter the wake-word numbers.
+                clock = Stopwatch()
+                trigger = "follow-up"
+                lead_in = FOLLOW_UP_SEC
+                time.sleep(SETTLE_SEC)
+                drain(q_in)
+                clock.lap("settle")
+                # Green only once it is actually listening: set before the
+                # settle, anything said in that 0.3s would be thrown away by a
+                # panel claiming to hear it.
+                panel.state("listening", f"follow-up {follow_up}")
 
-        def watched() -> bytes:
-            nonlocal seen
-            frame = read()
-            seen += 1
-            if seen % 3 == 0:
-                panel.level(vad.rms(frame))
-            return frame
+            # A fresh reader per pass, so no half-frame is carried over from
+            # the last one. Wrapped so the meter keeps moving while he talks:
+            # the main loop isn't running during a capture, and that is the one
+            # moment the readout most needs to show the microphone is live.
+            # Every third frame, because Tk redrawing 33 times a second to
+            # animate a bar of blocks would be the capture's own biggest cost.
+            read = vad.queue_reader(q_in, SAMPLERATE)
+            seen = 0
 
-        command, spoke = vad.capture(watched, level)
-        clock.lap("capture")
-        recorded = len(command) / (SAMPLERATE * 2)
-        print(f"[vad] recorded {recorded:.1f}s, {spoke:.1f}s of speech")
+            def watched() -> bytes:
+                nonlocal seen
+                frame = read()
+                seen += 1
+                if seen % 3 == 0:
+                    panel.level(vad.rms(frame))
+                return frame
 
-        panel.state("thinking")
+            command, spoke = vad.capture(watched, level, lead_in=lead_in)
+            clock.lap("capture")
+            recorded = len(command) / (SAMPLERATE * 2)
+            print(f"[vad] recorded {recorded:.1f}s, {spoke:.1f}s of speech")
 
-        # Pre-roll on the hotkey path only. Nothing was spoken there, so the
-        # buffer holds the room plus any command he ran into early -- worth
-        # having. On the wake-word path the buffer was just cleared of the
-        # acknowledgement, so there is nothing in it but the acknowledgement's
-        # own silence.
-        pre_roll = buffer.tail(PRE_ROLL_SEC) if trigger == "hotkey" else b""
-        audio_to_transcribe = pre_roll + command
+            # Silence through a follow-up window is him being done, not him
+            # being misheard -- so no "I didn't catch that", no transcription,
+            # no log row. Whisper handed silence is also exactly where it
+            # invents a sentence, and an invented follow-up would be answered.
+            if follow_up and not spoke:
+                print("[main] No follow-up; back to the wake word.")
+                break
 
-        # Transcribe. Wrapped for the same reason reply() is: this loop is
-        # meant to survive from login to shutdown, so a bad turn costs a turn.
-        # It was the one unwrapped stage, and a Whisper that raises on every
-        # call -- a missing CUDA library, as it turned out -- took the whole
-        # assistant down on the first wake word rather than one command.
-        try:
-            transcription = transcriber.transcribe_bytes(audio_to_transcribe)
-        except Exception as e:
-            print(f"[main] transcribe failed: {type(e).__name__}: {e}",
-                  file=sys.stderr)
-            transcription = ""
-        clock.lap("transcribe")
-        print(f"[main] User said: {transcription}")
-        panel.heard(transcription)
+            panel.state("thinking")
 
-        if transcription.strip():
-            answer = reply(agent, transcription)
+            # Pre-roll on the hotkey path only. Nothing was spoken there, so
+            # the buffer holds the room plus any command he ran into early --
+            # worth having. On the wake-word path the buffer was just cleared
+            # of the acknowledgement; on a follow-up it holds the reply.
+            pre_roll = buffer.tail(PRE_ROLL_SEC) if trigger == "hotkey" else b""
+            audio_to_transcribe = pre_roll + command
+
+            # Transcribe. Wrapped for the same reason reply() is: this loop is
+            # meant to survive from login to shutdown, so a bad turn costs a
+            # turn. It was the one unwrapped stage, and a Whisper that raises
+            # on every call -- a missing CUDA library, as it turned out -- took
+            # the whole assistant down on the first wake word.
+            try:
+                transcription = transcriber.transcribe_bytes(audio_to_transcribe)
+            except Exception as e:
+                print(f"[main] transcribe failed: {type(e).__name__}: {e}",
+                      file=sys.stderr)
+                transcription = ""
+            clock.lap("transcribe")
+            print(f"[main] User said: {transcription}")
+            panel.heard(transcription)
+
+            # "I didn't catch that" still opens a follow-up window, on purpose:
+            # the natural reply to it is to say the thing again, and making
+            # him say the wake word first is what this whole change removes.
+            answer = reply(agent, transcription) if transcription.strip() else NOT_HEARD
             clock.lap("action")
             panel.state("speaking")
             panel.replied(answer)
             tts.speak(answer)
-        else:
-            clock.lap("action")
-            panel.state("speaking")
-            panel.replied(NOT_HEARD)
-            tts.speak(NOT_HEARD)
-        clock.lap("speak")
+            clock.lap("speak")
 
-        # Last thing in the turn, and wrapped: a broken log must cost the
-        # measurement, never the assistant. Everything above has already
-        # happened by now -- he has his answer.
-        try:
-            measure.log(
-                {
-                    "trigger": trigger,
-                    "stages": clock.stages,
-                    "total_ms": clock.total(),
-                    # First word to last -- not the length of the recording,
-                    # which also holds the gap before he started and the hang
-                    # at the end. Both of those are silence he waited through,
-                    # and counting them here shortened the reported wait by
-                    # about a second, in the flattering direction. Named for
-                    # what it is, because "heard" read as "recorded" once
-                    # already and cost exactly that.
-                    "spoke_ms": round(spoke * 1000),
-                    "transcript": transcription.strip()[:200],
-                }
-            )
-        except Exception as e:
-            print(f"[main] voice log failed: {type(e).__name__}: {e}",
-                  file=sys.stderr)
+            # Wrapped: a broken log must cost the measurement, never the
+            # assistant. He already has his answer by now.
+            try:
+                measure.log(
+                    {
+                        "trigger": trigger,
+                        "stages": clock.stages,
+                        "total_ms": clock.total(),
+                        # First word to last -- not the length of the
+                        # recording, which also holds the gap before he started
+                        # and the hang at the end. Both are silence he waited
+                        # through, and counting them here shortened the
+                        # reported wait by about a second, in the flattering
+                        # direction. Named for what it is, because "heard" read
+                        # as "recorded" once already and cost exactly that.
+                        "spoke_ms": round(spoke * 1000),
+                        "transcript": transcription.strip()[:200],
+                    }
+                )
+            except Exception as e:
+                print(f"[main] voice log failed: {type(e).__name__}: {e}",
+                      file=sys.stderr)
+        else:
+            print(f"[main] {MAX_FOLLOW_UPS} follow-ups; back to the wake word.")
 
         # Clear rolling buffer
         buffer.clear()
