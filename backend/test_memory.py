@@ -104,6 +104,24 @@ def test_remember_is_a_safe_tool_that_writes_through_the_gate():
     assert len(list(d.glob("*.md"))) == 1
 
 
+def test_an_alias_in_any_case_or_spacing_finds_the_entity_notes():
+    """Case and spaces must not matter: "mind OS", "mindos" and "Jarvis" all
+    name MyndOS, and a note tagged MyndOS is recalled for each of them."""
+    _seed({"a": "entity: MyndOS\nports the router to piper", "b": "buy milk"})
+    for said in ("status of mind OS", "how is mindos", "what about JARVIS"):
+        assert "ports the router" in memory.context(said), said
+    assert "buy milk" not in memory.context("status of mind OS")
+
+
+def test_tag_last_tags_the_newest_note_and_keeps_its_text():
+    d = _seed({"old": "first fact", "new": "second fact"})
+    import os, time
+    os.utime(d / "old.md", (time.time() - 100, time.time() - 100))
+    memory.tag_last(entity="myndos")
+    assert (d / "new.md").read_text().startswith("entity: MyndOS\nsecond fact")
+    assert not (d / "old.md").read_text().startswith("entity:")
+
+
 if __name__ == "__main__":
     real_notes, real_log = memory.NOTES, tools.LOG_PATH
     tools.LOG_PATH = Path(tempfile.gettempdir()) / "myndos_test_actions.jsonl"
