@@ -1,3 +1,4 @@
+import datetime
 import sounddevice as sd
 import queue
 import sys
@@ -8,6 +9,7 @@ from transcriber import Transcriber
 from tts import tts
 from hotkey import Hotkey
 from wakeword import WakeWord
+import briefing
 import brain
 import measure
 import tools
@@ -388,6 +390,17 @@ def main():
                 panel.pump()
                 if key.pressed():
                     take_turn("hotkey")
+                elif briefing.due(datetime.datetime.now(), briefing.BRIEFING_AT,
+                                  briefing.last_fired()):
+                    # Recorded before it is spoken, so a crash mid-briefing
+                    # cannot make it repeat the same day.
+                    briefing.mark_fired(datetime.datetime.now())
+                    text = briefing.build()
+                    print(f"[briefing] {text}")
+                    panel.state("speaking", "briefing")
+                    panel.replied(text)
+                    tts.speak(text)
+                    panel.state("idle")
                 continue
 
             panel.level(vad.rms(data_bytes))
