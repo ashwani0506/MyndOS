@@ -53,3 +53,4 @@ backend/memory/
 # WAVs carry whichever SAPI5 voice this laptop has installed.
 backend/cache/
 .claude/
+backend/active.txt

@@ -10,6 +10,7 @@ from tts import tts
 from hotkey import Hotkey
 from wakeword import WakeWord
 import briefing
+import proactive
 import brain
 import measure
 import tools
@@ -318,6 +319,10 @@ def main():
             # A yes or no to a queued action is answered before the model sees
             # the sentence, so "yes" can never be read as a new request.
             answer = agent.resolve_pending(transcription) if transcription.strip() else None
+            # "Dismiss" silences a remark. It spends nothing: the day's remark
+            # was already recorded when it was made, so this can't buy another.
+            if answer is None and proactive.is_dismissal(transcription):
+                answer = "Dismissed."
             if answer is None:
                 answer = reply(agent, transcription) if transcription.strip() else NOT_HEARD
             # Anything the turn queued is read out now, so he hears what is
@@ -400,6 +405,14 @@ def main():
                     panel.state("speaking", "briefing")
                     panel.replied(text)
                     tts.speak(text)
+                    panel.state("idle")
+                elif (remark := proactive.next_remark(datetime.datetime.now())):
+                    # Same shape as the briefing, and the same one-per-day guard
+                    # in proactive.py. Shown and spoken, so it can be dismissed.
+                    print(f"[proactive] {remark}")
+                    panel.state("speaking", "remark")
+                    panel.replied(remark)
+                    tts.speak(remark)
                     panel.state("idle")
                 continue
 

@@ -17,6 +17,7 @@ FTS5 when it isn't -- write() and search() are the only call sites.
 import re
 import time
 from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 
 import tools
@@ -66,6 +67,50 @@ def _entity_of(text: str) -> str | None:
 
 
 def _terms(text: str) -> set[str]:
+    """Words worth matching on. Single characters are noise; two-letter words
+    are not -- "ai" and "ml" are most of what I talk about."""
+    return {w for w in _WORD.findall(text.lower()) if len(w) > 1}
+
+
+def _due_of(text: str) -> str | None:
+    """The `due:` date on a note (ISO text), read from its first three lines."""
+    for line in text.split("\n", 3)[:3]:
+        if line.strip().lower().startswith("due:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def _created_of(path: Path) -> date | None:
+    """The date a note was written, from its file name. Not the file's mtime:
+    copying or re-saving a note must not make it look newer than it is."""
+    try:
+        return date.fromisoformat(path.stem[:10])
+    except ValueError:
+        return None
+
+
+_WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def resolve_date(phrase: str, today: date) -> date:
+    """A date from something said or typed. Raises ValueError if unreadable.
+
+    Resolved here in code rather than left to the model, so "tomorrow" is the
+    same day every time it is read. A weekday means the next one after today,
+    so "on Friday" said on a Friday means a week today.
+    """
+    p = phrase.strip().lower()
+    if p == "today":
+        return today
+    if p == "tomorrow":
+        return today + timedelta(days=1)
+    if m := re.fullmatch(r"(?:in )?(\d+) days?", p):
+        return today + timedelta(days=int(m.group(1)))
+    if m := re.fullmatch(r"(?:on )?(\w+)", p):
+        if m.group(1) in _WEEKDAYS:
+            ahead = (_WEEKDAYS.index(m.group(1)) - today.weekday()) % 7 or 7
+            return today + timedelta(days=ahead)
+    return date.fromisoformat(p)  # "2026-12-10"; raises ValueError otherwise
     """Words worth matching on. Single characters are noise; two-letter words
     are not -- "ai" and "ml" are most of what I talk about."""
     return {w for w in _WORD.findall(text.lower()) if len(w) > 1}
@@ -131,12 +176,13 @@ def context(utterance: str) -> str:
     )
 
 
-def write(text: str, entity: str | None = None) -> Path:
+def write(text: str, entity: str | None = None, due: str | None = None) -> Path:
     """Save one note. Never overwrites: a new fact is a new file, so something
     I said a month ago doesn't vanish because today's phrasing collided.
 
-    An entity becomes the first line, `entity: MyndOS`, so the tag is visible
-    in the file and a plain edit can change or remove it."""
+    An entity becomes the first line, `entity: MyndOS`, and a due date the line
+    after it, `due: 2026-12-10`, so both are visible in the file and a plain
+    edit can change or remove them."""
     NOTES.mkdir(exist_ok=True)
     slug = _SLUG.sub("-", text.lower())[:40].strip("-") or "note"
     stem = f"{time.strftime('%Y-%m-%d')}-{slug}"
@@ -144,6 +190,10 @@ def write(text: str, entity: str | None = None) -> Path:
     while p.exists():
         p, n = NOTES / f"{stem}-{n}.md", n + 1
     body = text.strip() + "\n"
+    # Each prepend goes on top, so the last one applied is line one. Entity is
+    # applied last, which keeps it on line one where _entity_of reads it.
+    if due:
+        body = f"due: {due}\n{body}"
     if entity:
         body = f"entity: {entity}\n{body}"
     p.write_text(body, encoding="utf-8")
@@ -166,15 +216,34 @@ def tag(path: Path, entity: str) -> None:
     {
         "text": {"type": "string", "description": "The fact, in a sentence or two."},
         "entity": {"type": "string", "description": "What the fact is about, e.g. MyndOS."},
+        "due": {
+            "type": "string",
+            "description": "When it is due: today, tomorrow, in N days, a weekday, or YYYY-MM-DD.",
+        },
     },
 )
-def remember(text: str, entity: str = "") -> str:
+def remember(text: str, entity: str = "", due: str = "") -> str:
     """SAFE rather than CONFIRM: this writes a new file inside the assistant's
     own folder and never overwrites, so it isn't the destructive write that
     tier exists for. Every call lands in the action log either way, and the
-    notes are plain markdown I can read back and delete."""
+    notes are plain markdown I can read back and delete.
+
+    A due phrase that can't be read is refused rather than saved wrong: a note
+    with a bad date would silently never trigger its reminder."""
     tagged = entity_for(entity) if entity.strip() else None
-    return f"Saved to {write(text, tagged).name}" + (f", tagged {tagged}" if tagged else "")
+    when = None
+    if due.strip():
+        try:
+            when = resolve_date(due, date.today()).isoformat()
+        except ValueError:
+            return f"I couldn't read the date '{due}'. Nothing was saved."
+    name = write(text, tagged, when).name
+    parts = [f"Saved to {name}"]
+    if tagged:
+        parts.append(f"tagged {tagged}")
+    if when:
+        parts.append(f"due {when}")
+    return ", ".join(parts)
 
 
 @tools.tool(
