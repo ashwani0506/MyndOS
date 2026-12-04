@@ -12,6 +12,7 @@ import brain
 import handlers
 import media
 import memory
+import screen
 import tools
 
 HERE = Path(__file__).parent
